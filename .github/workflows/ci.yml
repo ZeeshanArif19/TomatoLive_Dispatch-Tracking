@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: tomato
+          POSTGRES_PASSWORD: tomato_dev_password
+          POSTGRES_DB: tomato_live
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U tomato -d tomato_live"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+      rabbitmq:
+        image: rabbitmq:3.13-management-alpine
+        env:
+          RABBITMQ_DEFAULT_USER: tomato
+          RABBITMQ_DEFAULT_PASS: tomato_dev_password
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd="rabbitmq-diagnostics -q ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      NODE_ENV: test
+      DATABASE_URL: postgres://tomato:tomato_dev_password@localhost:5432/tomato_live
+      REDIS_URL: redis://localhost:6379
+      RABBITMQ_URL: amqp://tomato:tomato_dev_password@localhost:5672
+      JWT_SECRET: ci_test_jwt_secret_at_least_32_characters_long
+      PAYMENT_WEBHOOK_SECRET: whsec_aiopen_r2_test
+      EVAL_ACTORS_ENABLED: "true"
+      RATE_LIMIT_ENABLED: "false"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Build
+        run: npm run build
+
+      - name: Run migrations
+        run: npm run migrate
+
+      - name: Run unit tests
+        run: npm run test:unit
+
+      - name: Run integration & concurrency tests
+        run: npm run test:integration && npm run test:concurrency
