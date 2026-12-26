@@ -56,12 +56,15 @@ export async function publishPendingOutboxEvents(batchSize: number = 50): Promis
           `UPDATE outbox_events
            SET attempts = $2,
                last_error = $3,
-               status = CASE WHEN $2 >= 10 THEN 'FAILED' ELSE 'PENDING' END,
+               status = 'PENDING',
                next_attempt_at = NOW() + ($4 || ' seconds')::interval
            WHERE id = $1`,
           [evt.id, nextAttempts, message, backoffSeconds]
         );
-        logger.error({ err, outboxId: evt.id }, 'Failed to publish outbox event');
+        logger.error(
+          { err, outboxId: evt.id, attempts: nextAttempts, retryInSeconds: backoffSeconds },
+          'Failed to publish outbox event; scheduled retry with backoff'
+        );
       }
     }
 

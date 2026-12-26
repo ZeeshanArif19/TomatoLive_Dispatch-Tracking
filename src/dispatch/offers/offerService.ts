@@ -72,7 +72,7 @@ export async function acceptOffer(
 
     if (offer.status === 'EXPIRED' || (offer.status === 'PENDING' && offer.is_expired)) {
       if (offer.status === 'PENDING') {
-        // Lazily finalize expiration + release capacity once inside this transaction
+        // Lazily finalize expiration + release capacity once and COMMIT before returning 409
         await client.query(
           `UPDATE rider_offers SET status = 'EXPIRED', responded_at = NOW() WHERE id = $1 AND status = 'PENDING'`,
           [offer.id]
@@ -83,12 +83,26 @@ export async function acceptOffer(
           [offer.id]
         );
         await client.query(
+          `INSERT INTO delay_events (order_id, category, description, source, metadata)
+           VALUES ($1, 'RIDER_ASSIGNMENT_DELAY', $2, 'accept_offer_lazy_expire', $3::jsonb)`,
+          [
+            offer.order_id,
+            `Rider offer ${offer.id} had already expired when acceptance was attempted`,
+            JSON.stringify({ offer_id: offer.id, rider_id: offer.rider_id }),
+          ]
+        );
+        await client.query(
           `INSERT INTO outbox_events (event_type, aggregate_type, aggregate_id, payload)
            VALUES ('ORDER_DISPATCH_RETRY', 'ORDER', $1, $2::jsonb)`,
           [offer.order_id, JSON.stringify({ order_id: offer.order_id, reason: 'offer_expired_on_accept' })]
         );
       }
-      throw Errors.conflict('This offer has expired and can no longer be accepted', 'OFFER_EXPIRED');
+      return {
+        expired: true as const,
+        offer_id: offer.id,
+        order_id: offer.order_id,
+        rider_id: riderId,
+      };
     }
 
     if (offer.status !== 'PENDING') {
@@ -153,6 +167,7 @@ export async function acceptOffer(
     );
 
     return {
+      expired: false as const,
       offer_id: offer.id,
       order_id: offer.order_id,
       rider_id: riderId,
@@ -160,6 +175,10 @@ export async function acceptOffer(
       status: 'ACCEPTED' as const,
     };
   });
+
+  if (result.expired) {
+    throw Errors.conflict('This offer has expired and can no longer be accepted', 'OFFER_EXPIRED');
+  }
 
   try {
     await getRedis().publish(
@@ -188,13 +207,18 @@ export async function rejectOffer(
   riderId: string,
   offerId: string
 ): Promise<{ offer_id: string; order_id: string; status: 'REJECTED' }> {
-  return withTransaction(async (client) => {
+  const result = await withTransaction(async (client) => {
     const offerRes = await client.query<{
       id: string;
       order_id: string;
       rider_id: string;
       status: string;
-    }>(`SELECT id, order_id, rider_id, status FROM rider_offers WHERE id = $1 FOR UPDATE`, [offerId]);
+      is_expired: boolean;
+    }>(
+      `SELECT id, order_id, rider_id, status, (expires_at <= NOW()) AS is_expired
+       FROM rider_offers WHERE id = $1 FOR UPDATE`,
+      [offerId]
+    );
 
     if (offerRes.rowCount === 0) {
       throw Errors.notFound('Offer not found', 'OFFER_NOT_FOUND');
@@ -202,6 +226,25 @@ export async function rejectOffer(
     const offer = offerRes.rows[0];
     if (offer.rider_id !== riderId) {
       throw Errors.forbidden('This offer does not belong to you', 'OFFER_FORBIDDEN');
+    }
+    if (offer.status === 'EXPIRED' || (offer.status === 'PENDING' && offer.is_expired)) {
+      if (offer.status === 'PENDING') {
+        await client.query(
+          `UPDATE rider_offers SET status = 'EXPIRED', responded_at = NOW() WHERE id = $1 AND status = 'PENDING'`,
+          [offer.id]
+        );
+        await client.query(
+          `UPDATE rider_capacity_reservations SET status = 'EXPIRED', updated_at = NOW()
+           WHERE offer_id = $1 AND status = 'OFFERED'`,
+          [offer.id]
+        );
+        await client.query(
+          `INSERT INTO outbox_events (event_type, aggregate_type, aggregate_id, payload)
+           VALUES ('ORDER_DISPATCH_RETRY', 'ORDER', $1, $2::jsonb)`,
+          [offer.order_id, JSON.stringify({ order_id: offer.order_id, reason: 'offer_expired_on_reject' })]
+        );
+      }
+      return { expired: true as const, offer_id: offer.id, order_id: offer.order_id };
     }
     if (offer.status !== 'PENDING') {
       throw Errors.conflict(`Offer is already ${offer.status}`, 'OFFER_NOT_PENDING');
@@ -222,8 +265,14 @@ export async function rejectOffer(
       [offer.order_id, JSON.stringify({ order_id: offer.order_id, reason: 'offer_rejected' })]
     );
 
-    return { offer_id: offer.id, order_id: offer.order_id, status: 'REJECTED' as const };
+    return { expired: false as const, offer_id: offer.id, order_id: offer.order_id, status: 'REJECTED' as const };
   });
+
+  if (result.expired) {
+    throw Errors.conflict('This offer has already expired', 'OFFER_EXPIRED');
+  }
+
+  return { offer_id: result.offer_id, order_id: result.order_id, status: result.status };
 }
 
 /**

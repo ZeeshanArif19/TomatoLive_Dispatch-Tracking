@@ -42,9 +42,9 @@ flowchart LR
 3. **One Pending Offer & One Active Assignment per Order:** Partial unique indexes:
    - `uq_rider_offers_one_pending_per_order` on `rider_offers(order_id) WHERE status = 'PENDING'`
    - `uq_rider_assignments_one_active_per_order` on `rider_assignments(order_id) WHERE status = 'ACTIVE'`
-4. **Strict Rider Capacity (Pending + Accepted):** Every pending offer inserts a `rider_capacity_reservations` row (`OFFERED`). Acceptance transitions `OFFERED → ACCEPTED` without consuming an extra slot. Expiration/rejection releases it once. Enforced by row locking (`FOR UPDATE SKIP LOCKED`) **and** a PostgreSQL trigger (`enforce_rider_capacity`).
-5. **Acceptance vs. Expiration Race:** Both `acceptOffer` and `expirePendingOffers` lock `rider_offers FOR UPDATE` and check PostgreSQL's authoritative `NOW()` clock. Late acceptance always returns `409 Conflict` (`OFFER_EXPIRED`).
-6. **Transactional Outbox:** `READY` transitions commit order status + `outbox_events` row atomically. The publisher relays to RabbitMQ with `FOR UPDATE SKIP LOCKED`.
+4. **Strict Rider Capacity (Pending + Accepted):** Every pending offer inserts a `rider_capacity_reservations` row (`OFFERED`). Acceptance transitions `OFFERED → ACCEPTED` without consuming an extra slot. Expiration/rejection releases it once. Enforced by row locking (`FOR UPDATE SKIP LOCKED`), a trigger on `rider_capacity_reservations` (`enforce_rider_capacity`), **and** a trigger on `riders` (`enforce_rider_capacity_on_rider_update`, blocking capacity reductions below active reservations).
+5. **Acceptance vs. Expiration Race:** Both `acceptOffer` and `rejectOffer` lock `rider_offers FOR UPDATE` and check PostgreSQL's authoritative `NOW()` clock. If an offer has already expired, the expiration, capacity release, and retry outbox event **commit** before returning `409 Conflict` (`OFFER_EXPIRED`).
+6. **Transactional Outbox & Reliable RabbitMQ:** `READY` transitions commit order status + `outbox_events` row atomically. The publisher uses `ConfirmChannel` (broker publisher confirms) with `FOR UPDATE SKIP LOCKED` and retains failed events as `PENDING` with capped 60s exponential backoff so extended broker outages never permanently lose dispatch events. The dispatch consumer auto-reconnects on channel close and records `messageId` in `processed_messages` alongside idempotent DB state checks.
 7. **Payment Webhook Security:** `express.raw({ type: 'application/json' })` captures raw bytes before `express.json()`. Verifies `HMAC-SHA256(secret, "<t>.<rawBody>")` using `crypto.timingSafeEqual`, rejects stale timestamps, verifies amount in integer minor units, and deduplicates `event_id` with a `UNIQUE` DB constraint.
 
 ## Quick Start (Docker Compose)
@@ -134,3 +134,41 @@ npm run load-test          # 100 riders, 300 concurrent orders
 - [x] OpenAPI 3 / Swagger UI at `/docs`
 - [x] Bonus: Redis-backed rate limiting (auth, location, default buckets)
 - [x] Docker Compose + GitHub Actions CI + Load Simulator
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the full system diagram, ER data model, concurrency invariants, and engineering trade-offs.
+
+## Test Logins (Seeded via `npm run seed`)
+
+Run `npm run seed` after migrations to create these local accounts and 5 nearby riders in Redis GEO:
+
+| Role | Email | Password | Notes |
+|---|---|---|---|
+| `ADMIN` | `admin@tomato.local` | `admin_password_123` | Full read access + delay summary |
+| `RESTAURANT` | `bistro@tomato.local` | `restaurant_password_123` | Tomato Bistro with 3 seeded menu items |
+| `CUSTOMER` | `customer@tomato.local` | `customer_password_123` | Demo customer account |
+| `RIDER` | `rider1@tomato.local` … `rider5@tomato.local` | `rider_password_123` | 5 riders, capacity `2`, seeded near `(31.224, 75.701)` |
+
+For automated evaluation, use `POST /api/eval/actors` (when `EVAL_ACTORS_ENABLED=true`) instead of seeded logins.
+
+## Feature Status
+
+| Area | Status | Notes |
+|---|---|---|
+| M1: Auth, Roles, Ownership, Validation | **Implemented & Verified** | JWT + bcrypt + 4 roles + Zod + consistent error envelopes |
+| M2: Orders, State Machine, Idempotency | **Implemented & Verified** | DB trigger + `Idempotency-Key` + `BIGINT` minor units (10-way race tested) |
+| M3: Redis GEO Location & Offline Detection | **Implemented & Verified** | `GEOADD`/`GEOSEARCH` + 60s heartbeat cutoff + stale cleanup |
+| M4: Outbox, RabbitMQ, Capacity, Expiration | **Implemented & Verified** | `ConfirmChannel`, auto-reconnect, `processed_messages`, `001` & `002` capacity triggers, lazy-expire commit-before-409, exact `GET /api/riders/:id/offers` shape |
+| M5: SSE Live Tracking & ETA | **Implemented (Proxy Live-Test Unverified)** | Redis Pub/Sub SSE + `X-Accel-Buffering: no` + early-disconnect cleanup + Haversine-adjusted ETA |
+| M6: Raw-Body HMAC Payment Webhooks | **Implemented & Verified** | Exact `<t>.<rawBody>`, `timingSafeEqual`, timestamp tolerance, 10-way replay tested, separate from restaurant acceptance |
+| M7: Grounded AI Support & Delay Classifier | **Implemented (Deterministic Fallback Verified)** | Tool names: `get_order_status`, `get_rider_location`, `calculate_order_eta`, `get_order_timeline`, `get_delay_events`; live OpenAI call requires `OPENAI_API_KEY` |
+| Bonus: Redis Rate Limiting | **Implemented** | `auth`, `location`, and `default` fixed-window buckets (fails open if Redis is unavailable) |
+| OpenAPI 3 / Swagger UI (`/docs`) | **Implemented** | Interactive spec served at `/docs` and `/docs/openapi.json` |
+| Full `docker compose up` + `npm run simulate` | **Not Run in Audit Session** | Individual Postgres, Redis, and RabbitMQ Testcontainers suites passed (30/30 total tests) |
+
+## AI Usage Log
+
+| Phase | How AI Was Used | Human / Test Verification |
+|---|---|---|
+| Initial Scaffold | Assisted with Express + TypeScript module layout, SQL schema, OpenAPI spec, Dockerfile, and GitHub Actions workflow. | Reviewed contracts, schema constraints, and `.env.example` defaults. |
+| Deep Engineering Audit | Audited source, migrations, triggers, workers, and tests against the India AI Open / AccioJobs rubric; identified lazy-expiration rollback bug, missing RabbitMQ publisher confirms, missing `riders.capacity` update trigger, outbox permanent-`FAILED` cap, dynamic env reload bug, consumer reconnect gap, and SSE cleanup/error gaps. | Verified with `npm run typecheck`, `npm run lint`, `npm run build`, 17 unit tests, 10 Testcontainers PostgreSQL concurrency tests, and 3 Testcontainers Postgres+Redis+RabbitMQ+API integration tests (30/30 passing). |
+| Documentation | Generated and aligned `ARCHITECTURE.md` and `README.md` sections (test logins, feature status, exact endpoints/tools, AI usage log). | Verified every login, endpoint path, and tool name directly against repository source files. |

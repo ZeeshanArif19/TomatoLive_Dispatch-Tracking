@@ -3,7 +3,7 @@ import { logger } from './config/logger';
 import { closePool } from './db/pool';
 import { closeRedis } from './config/redis';
 import { closeRabbit } from './messaging/rabbitmq';
-import { startDispatchConsumer } from './dispatch/workers/dispatchWorker';
+import { startDispatchConsumer, stopDispatchConsumer } from './dispatch/workers/dispatchWorker';
 import { publishPendingOutboxEvents } from './outbox/outboxPublisher';
 import { expirePendingOffers } from './dispatch/offers/offerService';
 import { cleanupStaleRiders } from './riders/location/riderLocationService';
@@ -67,6 +67,7 @@ async function main() {
 
 async function shutdown(signal: string) {
   stopping = true;
+  stopDispatchConsumer();
   logger.info({ signal }, 'Shutting down worker gracefully');
   for (const t of timers) clearInterval(t);
   await closeRabbit();

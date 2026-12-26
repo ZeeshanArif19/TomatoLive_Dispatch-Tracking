@@ -58,8 +58,9 @@ export function getEnv(): EnvConfig {
   return cachedEnv;
 }
 
-export function resetEnvCache(): void {
-  cachedEnv = null;
-}
+export const env: EnvConfig = getEnv();
 
-export const env = getEnv();
+export function resetEnvCache(): void {
+  cachedEnv = envSchema.parse(process.env);
+  Object.assign(env, cachedEnv);
+}

@@ -1,4 +1,4 @@
-import amqplib, { Channel, ChannelModel } from 'amqplib';
+import amqplib, { Channel, ChannelModel, ConfirmChannel } from 'amqplib';
 import { env } from '../config/env';
 import { logger } from '../config/logger';
 
@@ -9,7 +9,7 @@ export const QUEUES = {
 };
 
 let connection: ChannelModel | null = null;
-let publisherChannel: Channel | null = null;
+let publisherChannel: ConfirmChannel | null = null;
 
 export async function getRabbitConnection(): Promise<ChannelModel> {
   if (!connection) {
@@ -40,32 +40,51 @@ export async function assertDispatchTopology(channel: Channel): Promise<void> {
   });
 }
 
-export async function getPublisherChannel(): Promise<Channel> {
+export async function getPublisherChannel(): Promise<ConfirmChannel> {
   if (!publisherChannel) {
     const conn = await getRabbitConnection();
-    publisherChannel = await conn.createChannel();
-    await assertDispatchTopology(publisherChannel);
-    publisherChannel.on('close', () => {
+    const ch = await conn.createConfirmChannel();
+    await assertDispatchTopology(ch);
+    ch.on('close', () => {
       publisherChannel = null;
     });
-    publisherChannel.on('error', (err) => {
+    ch.on('error', (err) => {
       logger.error({ err }, 'RabbitMQ publisher channel error');
     });
+    publisherChannel = ch;
   }
   return publisherChannel;
 }
 
+/**
+ * Publishes a persistent message and waits for RabbitMQ broker publisher confirm.
+ * Rejects if the broker nacks or disconnects before confirming.
+ */
 export async function publishToDispatchQueue(
   messageId: string,
   payload: Record<string, unknown>
 ): Promise<void> {
   const ch = await getPublisherChannel();
   const content = Buffer.from(JSON.stringify(payload), 'utf8');
-  ch.sendToQueue(QUEUES.dispatch, content, {
-    persistent: true,
-    messageId,
-    contentType: 'application/json',
-    timestamp: Math.floor(Date.now() / 1000),
+
+  await new Promise<void>((resolve, reject) => {
+    ch.sendToQueue(
+      QUEUES.dispatch,
+      content,
+      {
+        persistent: true,
+        messageId,
+        contentType: 'application/json',
+        timestamp: Math.floor(Date.now() / 1000),
+      },
+      (err) => {
+        if (err) {
+          reject(err);
+        } else {
+          resolve();
+        }
+      }
+    );
   });
 }
 

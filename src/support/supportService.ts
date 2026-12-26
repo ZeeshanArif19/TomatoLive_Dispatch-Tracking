@@ -199,7 +199,7 @@ export async function askSupport(
         model: env.OPENAI_MODEL,
         messages,
         tools: TOOL_DEFINITIONS,
-        tool_choice: step === 0 ? 'auto' : 'auto',
+        tool_choice: step === 0 ? 'required' : 'auto',
       });
 
       const msg = completion.choices[0]?.message;

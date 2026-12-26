@@ -2,6 +2,7 @@ import { Router } from 'express';
 import Redis from 'ioredis';
 import { query } from '../db/pool';
 import { env } from '../config/env';
+import { logger } from '../config/logger';
 import { REDIS_KEYS } from '../config/redis';
 import { authenticate } from '../common/middleware/auth';
 import { Errors } from '../common/errors/AppError';
@@ -17,9 +18,26 @@ export const trackingRouter = Router();
  * Server-Sent Events (SSE) stream backed by Redis Pub/Sub for multi-instance fan-out.
  */
 trackingRouter.get('/:id/track', authenticate, async (req, res, next) => {
-  const orderId = req.params.id;
+  const orderId = String(req.params.id);
   let subscriber: Redis | null = null;
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let closed = false;
+
+  const channel = REDIS_KEYS.orderTrackChannel(orderId);
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    if (subscriber) {
+      const sub = subscriber;
+      subscriber = null;
+      sub.unsubscribe(channel).catch(() => {});
+      sub.quit().catch(() => {});
+    }
+  };
 
   try {
     const orderRes = await query<
@@ -46,7 +64,12 @@ trackingRouter.get('/:id/track', authenticate, async (req, res, next) => {
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
+    // Register close handlers BEFORE awaiting Redis subscription to prevent leaks on early disconnect
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+
     const writeEvent = (eventName: string, data: Record<string, unknown>) => {
+      if (closed) return;
       res.write(`event: ${eventName}\n`);
       res.write(`data: ${JSON.stringify(data)}\n\n`);
     };
@@ -77,12 +100,22 @@ trackingRouter.get('/:id/track', authenticate, async (req, res, next) => {
       timestamp: new Date().toISOString(),
     });
 
-    // Dedicated Redis Pub/Sub connection for this SSE stream (cleaned up on close)
-    const channel = REDIS_KEYS.orderTrackChannel(order.id);
-    subscriber = new Redis(env.REDIS_URL, { maxRetriesPerRequest: null });
-    await subscriber.subscribe(channel);
+    if (closed) return;
 
-    subscriber.on('message', (_ch, message) => {
+    // Dedicated Redis Pub/Sub connection for this SSE stream (cleaned up on close)
+    const sub = new Redis(env.REDIS_URL, { maxRetriesPerRequest: null });
+    sub.on('error', (err) => {
+      logger.warn({ err, orderId }, 'SSE Redis subscriber error');
+    });
+    subscriber = sub;
+
+    await sub.subscribe(channel);
+    if (closed) {
+      cleanup();
+      return;
+    }
+
+    sub.on('message', (_ch, message) => {
       try {
         const parsed = JSON.parse(message) as { type?: string };
         writeEvent(parsed.type ?? 'update', parsed);
@@ -93,29 +126,11 @@ trackingRouter.get('/:id/track', authenticate, async (req, res, next) => {
 
     // Keep-alive comment every 15s to prevent idle proxy timeouts
     heartbeatTimer = setInterval(() => {
+      if (closed) return;
       res.write(': keep-alive\n\n');
     }, 15000);
-
-    const cleanup = () => {
-      if (heartbeatTimer) {
-        clearInterval(heartbeatTimer);
-        heartbeatTimer = null;
-      }
-      if (subscriber) {
-        const sub = subscriber;
-        subscriber = null;
-        sub.unsubscribe(channel).catch(() => {});
-        sub.quit().catch(() => {});
-      }
-    };
-
-    req.on('close', cleanup);
-    res.on('close', cleanup);
   } catch (err) {
-    if (heartbeatTimer) clearInterval(heartbeatTimer);
-    if (subscriber) {
-      subscriber.quit().catch(() => {});
-    }
+    cleanup();
     next(err);
   }
 });
