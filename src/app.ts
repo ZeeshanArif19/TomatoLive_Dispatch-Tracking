@@ -32,6 +32,17 @@ export function createApp() {
     })
   );
 
+  // Service info root endpoint (for browser checks on base URL)
+  app.get('/', (_req, res) => {
+    res.status(200).json({
+      service: 'tomato-live-api',
+      status: 'ok',
+      docs: '/docs',
+      health: '/health',
+      ready: '/ready',
+    });
+  });
+
   // Health & readiness probes
   app.get('/health', (_req, res) => {
     res.status(200).json({ status: 'ok', service: 'tomato-live-api' });
