@@ -125,6 +125,12 @@ export const openApiSpec = {
     },
   },
   paths: {
+    '/': {
+      get: {
+        summary: 'Service info and links to docs/health endpoints',
+        responses: { '200': { description: 'OK' } },
+      },
+    },
     '/health': {
       get: {
         summary: 'Liveness check',

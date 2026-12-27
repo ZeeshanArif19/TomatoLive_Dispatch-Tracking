@@ -54,10 +54,20 @@ cp .env.example .env
 docker compose up --build
 ```
 
+- Service Info: `http://localhost:3000/`
 - API: `http://localhost:3000`
 - Swagger UI: `http://localhost:3000/docs`
 - Health / Readiness: `http://localhost:3000/health` | `http://localhost:3000/ready`
 - RabbitMQ Management: `http://localhost:15672` (`tomato` / `tomato_dev_password`)
+
+## Live Deployment
+
+- **Base URL:** `https://tomatoliveaiopen.duckdns.org` (`GET /` returns service status & links)
+- **Swagger UI:** `https://tomatoliveaiopen.duckdns.org/docs`
+- **Health / Readiness:** `https://tomatoliveaiopen.duckdns.org/health` | `https://tomatoliveaiopen.duckdns.org/ready`
+- **Verified on AWS EC2 (HTTPS via Nginx + Let's Encrypt):**
+  - 20-order smoke test: `20/20` created, dispatched, and assigned (`0` double assignments, `0` capacity violations, `0` failed ops).
+  - 200-order load test: `200/200` created and dispatched (`0` double assignments, `0` capacity violations, `0` failed ops, `779/779` outbox events published, expired offers cleanly released by expiration worker).
 
 ## Environment Variables
 
@@ -70,6 +80,9 @@ docker compose up --build
 | `JWT_SECRET` | Secret for signing JWTs | required in prod |
 | `PAYMENT_WEBHOOK_SECRET` | Webhook HMAC secret | `whsec_aiopen_r2_test` |
 | `EVAL_ACTORS_ENABLED` | Enables `POST /api/eval/actors` | `false` (`true` in compose) |
+| `RATE_LIMIT_ENABLED` | Enables Redis-backed rate limiting (forwarded by compose; `/api/eval` exempted) | `true` |
+| `RATE_LIMIT_DEFAULT_MAX` | Max requests per window for default API bucket (per IP before auth) | `200` |
+| `RATE_LIMIT_LOCATION_MAX` | Max requests per window for rider location pings | `120` |
 | `OPENAI_API_KEY` | Optional OpenAI key (falls back to deterministic DB mode) | `""` |
 
 ## Evaluation Hooks
