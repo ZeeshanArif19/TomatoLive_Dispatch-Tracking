@@ -59,8 +59,15 @@ export function createApp() {
   // JSON body parser for all other API routes
   app.use(express.json({ limit: '1mb' }));
 
-  // Default rate limiter for normal API routes
-  app.use('/api', rateLimit({ bucket: 'default', maxRequests: env.RATE_LIMIT_DEFAULT_MAX }));
+  // Default rate limiter for normal API routes (skip eval hook so automated runners are not blocked)
+  const defaultLimiter = rateLimit({ bucket: 'default', maxRequests: env.RATE_LIMIT_DEFAULT_MAX });
+  app.use('/api', (req, res, next) => {
+    if (req.path.startsWith('/eval')) {
+      next();
+      return;
+    }
+    void defaultLimiter(req, res, next);
+  });
 
   app.use('/api/auth', authRouter);
   app.use('/api/restaurants', restaurantsRouter);
